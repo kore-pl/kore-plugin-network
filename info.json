@@ -1,0 +1,45 @@
+{
+  "id": "network",
+  "name": "网络管理插件",
+  "version": "0.1.0",
+  "protocol": "kore.plugin.v1",
+  "lifecycle": "lazy",
+  "depth_level": "production",
+  "entry": "bin/network",
+  "capabilities": [
+    "system:admin",
+    "system:read",
+    "net:read",
+    "net:write"
+  ],
+  "method_capabilities": {
+    "network.ifaceList": "net:read",
+    "network.ifaceSet": "net:write",
+    "network.ifaceUp": "net:write",
+    "network.ifaceDown": "net:write",
+    "network.routeList": "net:read",
+    "network.routeAdd": "net:write",
+    "network.routeDelete": "net:write",
+    "network.dnsGet": "net:read",
+    "network.dnsSet": "net:write",
+    "network.portListen": "net:read",
+    "network.netStatus": "net:read",
+    "network.changes": "system:read"
+  },
+  "triggers": [],
+  "requires_kore": ">=0.1.0 <0.2.0",
+  "resources": {
+    "memory_mb": 6,
+    "cpu_quota": "15%",
+    "pids_max": 16
+  },
+  "depends_on": [],
+  "conflicts": [],
+  "scenario_tags": [
+    "ops",
+    "sec"
+  ],
+  "size_bytes": 1569965,
+  "requires_root": true,
+  "root_actions": []
+}

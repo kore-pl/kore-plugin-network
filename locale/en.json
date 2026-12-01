@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Network Management Plugin",
+    "description": "Reads interfaces, addresses, routes, DNS and listening ports, and produces network change plans with backup, read-back verification and rollback; outage protection forces confirmation for management interfaces and default routes, with no writes outside the install directory.",
+    "detail": "docs/DETAIL.en.md"
+  }
+}
