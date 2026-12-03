@@ -37,6 +37,11 @@ func (r *Runtime) collectIfaces() ([]Iface, []Route, *OpError) {
 }
 
 // collectRoutes 读取 IPv4 + IPv6 路由表。
+//
+// 截断口径分两层：parseRoutes 按族限容（单族超过 maxRoutes 时标注），
+// 这里再对**合并后**的列表限容——maxRoutes 的语义是「route.list 返回的条目上限
+// （防超大路由表把帧撑爆）」，如果只在每族内限容，v4 2000 + v6 2000 就能返回
+// 4000 条，文档承诺的帧上限被悄悄放大一倍。合并截断同样必须标注 truncated。
 func (r *Runtime) collectRoutes(ipPath string) ([]Route, bool, *OpError) {
 	v4Out, err := r.run([]string{ipPath, "-j", "route", "show"})
 	if err != nil {
@@ -55,6 +60,10 @@ func (r *Runtime) collectRoutes(ipPath string) ([]Route, bool, *OpError) {
 			all = append(all, v6Routes...)
 			truncated = truncated || v6Truncated
 		}
+	}
+	if len(all) > maxRoutes {
+		all = all[:maxRoutes]
+		truncated = true
 	}
 	return all, truncated, nil
 }
@@ -217,11 +226,10 @@ func (r *Runtime) portListen(ifaces []Iface) (PortListenResult, *OpError) {
 		}
 		return result, nil
 	}
-	listeners := parseSS(string(out))
-	if len(listeners) > maxListeners {
-		listeners = listeners[:maxListeners]
-		result.Truncated = true
-	}
+	// 截断标记必须来自解析器：它自己能区分「上游正好等于上限」与「上游超限被切」。
+	// 拿返回切片的长度在这里再比一次上限是恒假的（0.1.0 的缺陷），见 parseSS 注释。
+	listeners, truncated := parseSS(string(out))
+	result.Truncated = truncated
 	attributable := false
 	for index := range listeners {
 		listeners[index].Iface = resolveListenerIface(listeners[index].Address, ifaces)

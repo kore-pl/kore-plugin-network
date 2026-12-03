@@ -8,6 +8,9 @@ import (
 
 // ManagementSource* 是"当前管理网卡"的判定依据。
 const (
+	// ManagementSourceEnv 表示由运维显式指认（KORE_NETWORK_MANAGEMENT_IFACE /
+	// KORE_MANAGEMENT_IFACE），优先级最高。
+	ManagementSourceEnv = "management_iface"
 	// ManagementSourceSSH 表示由 SSH 连接的对端地址反推出网卡。
 	ManagementSourceSSH = "ssh_connection"
 	// ManagementSourceDefaultRoute 表示退化为"承担默认路由的网卡"。
@@ -34,15 +37,22 @@ var managementEnvVars = []string{
 //
 // 判不出来时返回 ("", unknown)——**不猜**。调用方必须把"判不出来"当成
 // "不能保证不是管理口"，从而对 iface down / 改地址走更强的确认。
+//
+// 注意：第 1 级即便运维指认了，也要求该网卡**真实存在**。指认一张不存在的网卡
+// 时不能静默退到下一级而不留痕——这里返回 unknown 并让调用方看到 source=unknown，
+// 因为"运维以为它指认成功、实际却按默认路由判"比"判不出来"更危险。
 func (r *Runtime) detectManagement(ifaces []Iface, routes []Route) (string, string) {
 	for _, name := range managementEnvVars {
-		if value := strings.TrimSpace(os.Getenv(name)); value != "" {
-			if _, ok := findIface(ifaces, value); ok {
-				return value, ManagementSourceSSH
-			}
-			// 环境变量指向不存在的网卡：不静默忽略，退到下一级判据。
+		value := strings.TrimSpace(os.Getenv(name))
+		if value == "" {
 			continue
 		}
+		if _, ok := findIface(ifaces, value); ok {
+			return value, ManagementSourceEnv
+		}
+		// 显式指认的网卡不存在：**不猜**，直接按 unknown 处理。
+		// （旧实现静默退到下一级，会让面板显示一个"看起来判定成功"的其它网卡。）
+		return "", ManagementSourceUnknown
 	}
 	if bySSH := managementFromSSH(ifaces); bySSH != "" {
 		return bySSH, ManagementSourceSSH
@@ -104,23 +114,30 @@ func managementFromDefaultRoute(routes []Route) string {
 // 这是断网保护的核心判定，返回 (风险等级, 人话原因, 是否会切断管理通道)。
 //
 // 规则（按严重度排序，命中即返回）：
-//  1. 目标是管理网卡 且 操作会移除/改变其地址或置 down → high + breaks=true
-//  2. 目标是管理网卡 且 只是调整已存在地址的次要属性 → medium
-//  3. 目标是回环网卡 → high（down 掉 lo 会让本机大量服务失效）
-//  4. 其它 → low
+//  1. 目标是回环网卡 → high（down 掉 lo 会让本机大量服务失效）
+//  2. 判不出管理网卡（unknown）且操作会改变可达性（iface.down / iface.set）
+//     → high + breaks=true（**不放宽**：不知道是不是管理口 ≠ 不是管理口）
+//  3. 目标是管理网卡且操作会移除/改变其地址或置 down → high + breaks=true
+//  4. 其它 → medium / low
 //
-// 判不出管理网卡（unknown）时**不放宽**：任何 iface down 都按 high 处理，
-// 因为"我不知道这是不是管理口"不等于"它不是管理口"。
+// 第 2 条是本函数最关键的判据：旧实现只在 iface.down 上把 unknown 提为 high，
+// iface.set 仍落到 medium，于是"判不出管理口时改地址"只要求 medium 级确认——
+// 而改地址比 down 更容易失联（down 至少运维知道要 up 回来，改错地址则回连不上）。
+// 现在两条改变可达性的动作对 unknown 一律 high + force。
 func assessIfaceRisk(iface Iface, managementIface string, managementKnown bool, action string) (string, string, bool) {
 	if iface.Loopback {
 		return RiskHigh, "回环网卡 lo 承载本机大量服务（数据库 socket、容器网络、面板自身 UDS），启停或改地址会让它们全部失效", true
 	}
-	isManagement := managementKnown && managementIface == iface.Name
-	if !managementKnown && action == "iface.down" {
+	// 只有"改变可达性"的动作才吃 unknown 的 high：iface.up 是恢复性动作，
+	// 即便判不出管理口也不会造成失联，强行 high 只会让正常操作不可用。
+	changesReachability := action == "iface.down" || action == "iface.set"
+	if !managementKnown && changesReachability {
 		return RiskHigh,
-			"无法判定当前管理网卡（未检测到 SSH 连接与默认路由），因此任何网卡 down 都按可能切断管理连接处理；" +
-				"如确认安全，请用 force=true + confirm 令牌显式承担风险", true
+			"无法判定当前管理网卡（未检测到显式指认 / SSH 连接 / 默认路由），" +
+				"因此该操作按可能切断管理连接处理；如确认安全，请用 force=true + confirm 令牌显式承担风险",
+			true
 	}
+	isManagement := managementKnown && managementIface == iface.Name
 	switch action {
 	case "iface.down":
 		if isManagement {

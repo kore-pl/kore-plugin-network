@@ -1,6 +1,7 @@
 package netop
 
 import (
+	"fmt"
 	"net"
 	"path/filepath"
 	"strings"
@@ -21,13 +22,19 @@ type ifaceSetRequest struct {
 	Confirm string `json:"confirm"`
 	// Force 表示用户显式承担风险（只在"判不出管理网卡"时需要）。
 	Force bool `json:"force"`
-	// DryRun 为 true 时只返回计划、不登记账本（默认 true：当前版本写动作不可执行）。
+	// DryRun 为 true 时只返回计划、不登记账本（缺省即 true：安全默认）。
 	DryRun *bool `json:"dry_run"`
+	// Apply 为 true 时**真实执行**计划里的 iproute2 步骤并回读校验。
+	//
+	// 为什么与 DryRun 分开：dry_run=false 的语义只是"留痕"，若把它等同于执行，
+	// 用户去掉演练标记就会改掉网络。执行是独立的显式高危意图，必须单独声明。
+	Apply bool `json:"apply"`
 }
 
 // ifaceSetResult 是 network.ifaceSet 的结果。
 type ifaceSetResult struct {
-	// Plan 是完整执行计划（原值→新值→备份→应用→回读→回滚）。
+	// Plan 是完整执行计划（原值→新值→备份→应用→回读→回滚），
+	// 其中 plan.execution 是真实执行结果（未执行时 attempted=false）。
 	Plan ChangePlan `json:"plan"`
 	// JournalRecorded 表示计划已登记进变更账本。
 	JournalRecorded bool `json:"journal_recorded"`
@@ -130,6 +137,31 @@ func (r *Runtime) ifaceSet(request ifaceSetRequest) (ifaceSetResult, *OpError) {
 	builder.risk(risk, riskReason, breaks)
 	builder.hostPath(NetplanDirPath)
 	warnings := []string{}
+
+	// iproute2 直写路径（运行期生效）+ 后端持久化路径（给人看的后续步骤）。
+	//
+	// 顺序刻意是「先直写、再持久化」：直写是**立刻生效**的那条，持久化是重启后
+	// 仍然生效的那条。旧版本只给持久化计划，等于让用户在「改不了」和「改了就断」
+	// 之间二选一；现在两条都给，并在 warnings 里说清前者临时、后者需手工。
+	ipPath, hasIP := r.resolve("ip")
+	if hasIP {
+		builder.exec("apply", ActionIPAddrReplace, []string{"ip", "addr", "replace"},
+			[]string{cidr, "dev", ifaceName}, true,
+			"经内核受控通道执行 `ip addr replace`：**临时生效，重启失效**。已回读确认（见 execution.read_back）")
+		if gateway != "" {
+			builder.exec("apply", ActionIPRouteReplace, []string{"ip", "route", "replace"},
+				[]string{"default", "via", gateway, "dev", ifaceName}, true,
+				"经内核受控通道执行 `ip route replace default`：**临时生效，重启失效**")
+		}
+		if len(dnsServers) > 0 {
+			warnings = append(warnings,
+				"DNS 变更不经 iproute2 落地：需 resolvectl（内核形状只接受声明期 iface，运行期 iface 无法传入）"+
+					"或后端配置文件（见 backend 步骤）")
+		}
+	} else {
+		warnings = append(warnings, "未找到 ip 命令：只能给出后端持久化计划，无法直写")
+	}
+
 	if backend == BackendNetplan {
 		// netplan 目标文件：优先改已存在的、管这张卡的 yaml，否则新建一个。
 		target := r.netplanTargetFile(ifaceName)
@@ -138,14 +170,17 @@ func (r *Runtime) ifaceSet(request ifaceSetRequest) (ifaceSetResult, *OpError) {
 		builder.step("apply",
 			"# 编辑 "+quote(target)+"：为 "+quote(ifaceName)+" 写入 addresses: ["+quote(cidr)+"]"+
 				optionalLine("gateway4/routes", gateway)+optionalLine("nameservers.addresses", strings.Join(dnsServers, ", ")),
-			true, "按 netplan 语法写入（YAML 缩进敏感，建议用 netplan set 或先 netplan get 核对结构）")
+			true, "持久化：按 netplan 语法写入（YAML 缩进敏感，建议用 netplan set 或先 netplan get 核对结构）")
+		builder.step("apply", "# netplan apply（需内核扩 netplan 形状后本插件才能代执行；当前请手工执行）", true,
+			"persistent：让 netplan 配置生效；**netplan 不在 RootCommandPolicies 内**，插件无法代执行")
 	} else if backend == BackendNetworkManager {
 		builder.hostPath("/etc/NetworkManager/system-connections/")
 		builder.step("apply",
 			"nmcli connection modify "+quote(ifaceName)+" ipv4.addresses "+quote(cidr)+
 				optionalCmd(" ipv4.gateway ", gateway)+optionalCmd(" ipv4.dns ", strings.Join(dnsServers, " "))+
 				" ipv4.method manual",
-			true, "写入 NM 连接配置（keyfile 落在 /etc/NetworkManager/system-connections/）；连接名需与网卡名一致，否则先核对")
+			true, "持久化：写入 NM 连接配置（keyfile 落在 /etc/NetworkManager/system-connections/）；"+
+				"连接名需与网卡名一致，否则先核对。nmcli 的 ipv4.addresses 写形状未开放，插件无法代执行")
 	} else if backend == BackendNetworkd {
 		target := filepath.Join(NetworkdDirPath, "10-kore-"+ifaceName+".network")
 		builder.hostPath(NetworkdDirPath)
@@ -154,24 +189,27 @@ func (r *Runtime) ifaceSet(request ifaceSetRequest) (ifaceSetResult, *OpError) {
 		builder.step("apply",
 			"# 写 "+quote(target)+"：[Match] Name="+ifaceName+" / [Network] Address="+cidr+
 				optionalCmd(" Gateway=", gateway)+optionalCmd(" DNS=", strings.Join(dnsServers, " ")),
-			true, "systemd-networkd 的 .network 文件；写后需 networkctl reload + reconfigure")
+			true, "持久化：systemd-networkd 的 .network 文件；写后需 networkctl reload + reconfigure（networkctl 不在形状表内）")
 	} else {
 		warnings = append(warnings,
 			"本机没有声明式网络管理器（仅 iproute2）：任何改动都**重启即失效**，持久化需用户自行选择 netplan / NetworkManager / systemd-networkd")
 	}
-	applySteps, verifySteps := backendApplyCommands(backend, ifaceName)
-	for _, step := range applySteps {
-		builder.step(step.Phase, step.Command, step.NeedsRoot, step.Note)
-	}
-	for _, step := range verifySteps {
-		builder.step(step.Phase, step.Command, step.NeedsRoot, step.Note)
-	}
-	// 回滚：恢复备份 + 重新 apply，并回读校验回滚是否真的生效。
-	rollback := "cp -a " + quote(builder.plan.BackupPath) + " " + quote(r.netplanTargetFile(ifaceName)) +
-		" && " + rollbackApplyCommand(backend) + " && ip -j addr show dev " + quote(ifaceName)
-	if backend == BackendIfaceDirect || backend == BackendNone {
-		rollback = "ip addr flush dev " + quote(ifaceName) + " && ip addr add " + quote(describeIfaceAddrs(iface)) +
-			" dev " + quote(ifaceName) + " && ip -j addr show dev " + quote(ifaceName)
+
+	// 回读校验：直写路径必须有回读，否则「命令退出 0」不等于「地址已生效」。
+	verifyArgv, verifyCheck := addressVerify(ipPath, ifaceName, cidr)
+	builder.argv("verify", verifyArgv, false,
+		"回读地址：必须看到目标 CIDR 才算生效（命令退出 0 不代表配置已应用）")
+
+	// 回滚：直写路径用 iproute2 复原，持久化路径用备份复原。
+	// 两条都必须以**回读**结尾——只跑 cp 不 apply 等于没回滚。
+	rollback := "ip addr flush dev " + quote(ifaceName) +
+		optionalCmd(" && ip addr add ", restoreAddrs(iface)) +
+		optionalCmd(" && ip route replace default via ", gateway) +
+		optionalCmd(" dev ", pickNonEmpty(gateway, ifaceName)) +
+		" && ip -j addr show dev " + quote(ifaceName)
+	if builder.plan.BackupPath != "" && backend != BackendIfaceDirect && backend != BackendNone {
+		rollback = "cp -a " + quote(builder.plan.BackupPath) + " " + quote(r.netplanTargetFile(ifaceName)) +
+			" && " + rollbackApplyCommand(backend) + " && ip -j addr show dev " + quote(ifaceName)
 	}
 	builder.rollback(rollback)
 	builder.step("rollback", rollback, true,
@@ -179,7 +217,9 @@ func (r *Runtime) ifaceSet(request ifaceSetRequest) (ifaceSetResult, *OpError) {
 	plan := builder.build()
 
 	result := ifaceSetResult{Plan: plan, Warnings: warnings}
-	r.recordPlan(&result, "iface 地址配置", request.DryRun)
+	// 真实执行（dry_run=false 且调用方要求 apply 时）。执行结论进账本，不推测。
+	r.applyOrRecord(&result, "iface 地址配置", request.DryRun, request.Apply,
+		executeTarget{verifyArgv: verifyArgv, verifyCheck: verifyCheck})
 	if backendDetail != "" {
 		result.Warnings = append(result.Warnings, "后端探测："+backendDetail)
 	}
@@ -192,6 +232,8 @@ type ifaceSwitchRequest struct {
 	Confirm string `json:"confirm"`
 	Force   bool   `json:"force"`
 	DryRun  *bool  `json:"dry_run"`
+	// Apply 为 true 时真实执行 `ip link set dev <iface> up|down` 并回读校验。
+	Apply bool `json:"apply"`
 }
 
 // ifaceSwitch 生成网卡启停计划。
@@ -253,26 +295,42 @@ func (r *Runtime) ifaceSwitch(request ifaceSwitchRequest, up bool) (ifaceSetResu
 	// 启停不写宿主配置文件（ip link set 是运行期状态），但仍要登记为"用户批准的变更"：
 	// 用户需要看到"面板什么时候动过网络"。
 	builder.hostPath("运行期状态：" + ifaceName + "（不写配置文件，重启按宿主原配置恢复）")
-	command := "ip link set dev " + quote(ifaceName) + " down"
+	ipPath, hasIP := r.resolve("ip")
+	linkState := "down"
+	rollbackState := "up"
 	if up {
-		command = "ip link set dev " + quote(ifaceName) + " up"
+		linkState = "up"
+		rollbackState = "down"
 	}
-	builder.step("apply", command, true,
-		"运行期生效；不涉及持久化配置，重启后按宿主既有配置恢复")
+	if hasIP {
+		// 真实执行路径：`ip link set dev <iface> up|down`。
+		//
+		// 内核 HEAD 已为 `ip link set dev <iface> up|down` 提供 Tail（ADR-0073），
+		// 因此经 root-action 执行；受保护网卡/管理网卡的判定仍在插件侧先做。
+		actionID := ActionIPLinkUp
+		if !up {
+			actionID = ActionIPLinkDown
+		}
+		builder.exec("apply", actionID, []string{"ip", "link", "set", "dev"},
+			[]string{ifaceName, linkState}, true,
+			"经内核受控通道执行 `ip link set`：运行期生效；不涉及持久化配置，重启后按宿主既有配置恢复")
+	} else {
+		builder.step("apply", "# 未找到 ip 命令：无法执行 `ip link set dev "+ifaceName+" "+linkState+"`", true,
+			"请安装 iproute2 后重试")
+	}
 	// 若后端是 netplan/NM，额外给出"持久化停用"的做法（避免用户以为改完永久生效）。
 	if backend == BackendNetplan {
 		builder.step("apply", "# 持久化停用需改 "+NetplanDirPath+" 下对应 yaml（optional: true 或移除该网卡配置）", true,
-			"ip link set 不持久化：想让停用跨重启生效必须改后端配置")
+			"ip link set 不持久化：想让停用跨重启生效必须改后端配置（netplan 形状内核未开放）")
 	} else if backend == BackendNetworkManager {
 		builder.step("apply", "nmcli connection modify "+quote(ifaceName)+" connection.autoconnect no", true,
-			"让 NM 不再自动拉起该连接（持久化停用的 NM 做法）")
+			"让 NM 不再自动拉起该连接（持久化停用的 NM 做法；该写形状内核未开放，需手工执行）")
 	}
-	builder.step("verify", "ip -j addr show dev "+quote(ifaceName), false,
-		"回读状态：down 后 operstate 应为 DOWN；仍为 UP 说明没生效")
-	rollbackCommand := "ip link set dev " + quote(ifaceName) + " up"
-	if up {
-		rollbackCommand = "ip link set dev " + quote(ifaceName) + " down"
-	}
+	verifyArgv, verifyCheck := linkStateVerify(ipPath, ifaceName, linkState)
+	builder.argv("verify", verifyArgv, false,
+		"回读状态：down 后 operstate 应为 DOWN、up 后应为 UP；不符说明没生效")
+	rollbackArgv := []string{ipPath, "link", "set", "dev", ifaceName, rollbackState}
+	rollbackCommand := joinArgv(rollbackArgv)
 	builder.rollback(rollbackCommand)
 	builder.step("rollback", rollbackCommand+" && ip -j addr show dev "+quote(ifaceName), true,
 		"反向操作并回读确认")
@@ -281,8 +339,24 @@ func (r *Runtime) ifaceSwitch(request ifaceSwitchRequest, up bool) (ifaceSetResu
 	if backendDetail != "" {
 		result.Warnings = append(result.Warnings, "后端探测："+backendDetail)
 	}
-	r.recordPlan(&result, "网卡"+map[bool]string{true: "启用", false: "停用"}[up], request.DryRun)
+	r.applyOrRecord(&result, "网卡"+map[bool]string{true: "启用", false: "停用"}[up], request.DryRun,
+		request.Apply, executeTarget{verifyArgv: verifyArgv, verifyCheck: verifyCheck})
 	return result, nil
+}
+
+// linkStateVerify 返回"网卡 up/down 是否真的生效"的回读 argv 与判定函数。
+//
+// 判定口径：`ip -j addr show dev X` 的 flags 里必须**有/没有** UP 位。
+// 不用 operstate 判定：`ip link set up` 之后 operstate 可能是 UNKNOWN（虚拟网卡常见），
+// 用 operstate 会把「已经 up 成功」误判成失败。
+func linkStateVerify(ipPath, iface, want string) ([]string, func([]byte) bool) {
+	if ipPath == "" {
+		return nil, nil
+	}
+	argv := []string{ipPath, "-j", "addr", "show", "dev", iface}
+	return argv, func(out []byte) bool {
+		return jsonHasLinkFlag(out, "UP", want == "up")
+	}
 }
 
 // routeWriteRequest 是 network.routeAdd / routeDelete 的入参。
@@ -303,6 +377,8 @@ type routeWriteRequest struct {
 	Force bool `json:"force"`
 	// DryRun 只返回计划、不登记账本。
 	DryRun *bool `json:"dry_run"`
+	// Apply 为 true 时真实执行并回读校验。
+	Apply bool `json:"apply"`
 }
 
 // routeAdd 生成添加路由的计划。
@@ -360,12 +436,36 @@ func (r *Runtime) routeAdd(request routeWriteRequest) (ifaceSetResult, *OpError)
 	}
 	backend, backendDetail := r.probeBackend()
 	builder := newPlan("route.add", backend, cidr)
-	command := "ip route add " + quote(cidr) + optionalCmd(" via ", gateway) + " dev " + quote(dev) +
-		optionalCmd(" metric ", itoaOrEmpty(request.Metric))
 	builder.values("无该路由", describeRoute(Route{Dst: cidr, Gateway: gateway, Dev: dev, Metric: request.Metric, Family: family}))
 	builder.risk(risk, riskReason, breaks)
 	builder.hostPath("运行期路由表（ip route，不持久化）")
-	builder.step("apply", command, true, "运行期生效；重启即失效，持久化见下方 persistent 步骤")
+	warnings := make([]string, 0, 1)
+	ipPath, hasIP := r.resolve("ip")
+	if hasIP {
+		if gateway != "" && request.Metric == 0 {
+			// 内核形状是 `ip route add <dst> via <ip> dev <iface>`：只覆盖有网关、
+			// 无 metric 的组合；其余组合保留无映射步骤，低权下如实 E_UNSUPPORTED。
+			builder.exec("apply", ActionIPRouteAdd, []string{"ip", "route", "add"},
+				[]string{cidr, "via", gateway, "dev", dev}, true,
+				"经内核受控通道执行 `ip route add`：运行期生效；重启即失效")
+		} else {
+			routeArgv := []string{ipPath, "route", "add", cidr}
+			if gateway != "" {
+				routeArgv = append(routeArgv, "via", gateway)
+			}
+			routeArgv = append(routeArgv, "dev", dev)
+			if request.Metric > 0 {
+				routeArgv = append(routeArgv, "metric", itoa(request.Metric))
+			}
+			builder.argv("apply", routeArgv, true,
+				"运行期生效；该参数组合（无网关或带 metric）内核形状无法表达，低权下只能由 root 直跑或手工执行")
+			warnings = append(warnings,
+				"该路由带 metric 或无网关：内核 `ip route add` 形状只接受 `<dst> via <ip> dev <iface>`，"+
+					"插件无法经通道执行；本步骤需要 root 直跑或手工执行")
+		}
+	} else {
+		builder.step("apply", "# 未找到 ip 命令：无法执行 ip route add", true, "请安装 iproute2 后重试")
+	}
 	if request.Persistent {
 		persist := persistentRouteCommands(backend, cidr, gateway, dev, request.Metric)
 		for _, step := range persist {
@@ -373,18 +473,25 @@ func (r *Runtime) routeAdd(request routeWriteRequest) (ifaceSetResult, *OpError)
 		}
 		builder.hostPath(NetplanDirPath)
 	}
-	builder.step("verify", "ip -j route show "+quote(cidr), false,
+	verifyArgv, verifyCheck := routeVerify(ipPath, cidr)
+	builder.argv("verify", verifyArgv, false,
 		"回读：必须能看到该路由且 via/dev/metric 与预期一致")
-	rollback := "ip route del " + quote(cidr) + optionalCmd(" via ", gateway) + " dev " + quote(dev)
+	rollbackArgv := []string{ipPath, "route", "del", cidr}
+	if gateway != "" {
+		rollbackArgv = append(rollbackArgv, "via", gateway)
+	}
+	rollbackArgv = append(rollbackArgv, "dev", dev)
+	rollback := joinArgv(rollbackArgv)
 	builder.rollback(rollback)
 	builder.step("rollback", rollback+" && ip -j route show "+quote(cidr), true,
 		"删除该路由并回读确认（回读里不应再出现它）")
 	plan := builder.build()
-	result := ifaceSetResult{Plan: plan, Warnings: []string{}}
+	result := ifaceSetResult{Plan: plan, Warnings: warnings}
 	if backendDetail != "" {
 		result.Warnings = append(result.Warnings, "后端探测："+backendDetail)
 	}
-	r.recordPlan(&result, "添加路由", request.DryRun)
+	r.applyOrRecord(&result, "添加路由", request.DryRun, request.Apply,
+		executeTarget{verifyArgv: verifyArgv, verifyCheck: verifyCheck})
 	return result, nil
 }
 
@@ -472,13 +579,33 @@ func (r *Runtime) routeDelete(request routeWriteRequest) (ifaceSetResult, *OpErr
 	builder.values(describeRoute(*matched), "无该路由")
 	builder.risk(risk, riskReason, breaks)
 	builder.hostPath("运行期路由表（ip route，不持久化）")
-	command := "ip route del " + quote(matched.Dst) + optionalCmd(" via ", matched.Gateway) +
-		optionalCmd(" dev ", matched.Dev) + optionalCmd(" metric ", itoaOrEmpty(matched.Metric))
-	builder.step("apply", command, true, "删除该路由（运行期）")
-	builder.step("verify", "ip -j route show "+quote(cidr), false,
+	ipPath, hasIP := r.resolve("ip")
+	if hasIP {
+		// 内核形状是 `ip route del <dst> [dev <iface>]`：via/metric 不可表达，
+		// 选择「dst + dev」定位；同 dst+dev 多 metric 的极端场景按第一条删除。
+		delArgs := []string{matched.Dst}
+		if matched.Dev != "" {
+			delArgs = append(delArgs, "dev", matched.Dev)
+		}
+		builder.exec("apply", ActionIPRouteDel, []string{"ip", "route", "del"}, delArgs, true,
+			"经内核受控通道删除该路由（运行期）")
+	} else {
+		builder.step("apply", "# 未找到 ip 命令：无法执行 ip route del", true, "请安装 iproute2 后重试")
+	}
+	verifyArgv, verifyCheck := routeAbsentVerify(ipPath, matched.Dst)
+	builder.argv("verify", verifyArgv, false,
 		"回读：该路由不应再出现（默认路由被删后 `ip route show default` 应为空）")
-	rollback := "ip route add " + quote(matched.Dst) + optionalCmd(" via ", matched.Gateway) +
-		optionalCmd(" dev ", matched.Dev) + optionalCmd(" metric ", itoaOrEmpty(matched.Metric))
+	addArgv := []string{ipPath, "route", "add", matched.Dst}
+	if matched.Gateway != "" {
+		addArgv = append(addArgv, "via", matched.Gateway)
+	}
+	if matched.Dev != "" {
+		addArgv = append(addArgv, "dev", matched.Dev)
+	}
+	if matched.Metric > 0 {
+		addArgv = append(addArgv, "metric", itoa(matched.Metric))
+	}
+	rollback := joinArgv(addArgv)
 	builder.rollback(rollback)
 	builder.step("rollback", rollback+" && ip -j route show "+quote(cidr), true,
 		"重新添加该路由并回读确认")
@@ -487,7 +614,8 @@ func (r *Runtime) routeDelete(request routeWriteRequest) (ifaceSetResult, *OpErr
 	if backendDetail != "" {
 		result.Warnings = append(result.Warnings, "后端探测："+backendDetail)
 	}
-	r.recordPlan(&result, "删除路由", request.DryRun)
+	r.applyOrRecord(&result, "删除路由", request.DryRun, request.Apply,
+		executeTarget{verifyArgv: verifyArgv, verifyCheck: verifyCheck})
 	return result, nil
 }
 
@@ -501,6 +629,8 @@ type dnsSetRequest struct {
 	Confirm string `json:"confirm"`
 	// DryRun 只返回计划、不登记账本。
 	DryRun *bool `json:"dry_run"`
+	// Apply 为 true 时尝试真实执行（dnsSet 本版本无可用形状，会如实返回 E_UNSUPPORTED）。
+	Apply bool `json:"apply"`
 }
 
 // dnsSet 生成 DNS 配置变更计划。
@@ -569,22 +699,155 @@ func (r *Runtime) dnsSet(request dnsSetRequest) (ifaceSetResult, *OpError) {
 		"任何一步失败都按这条回滚；回滚后必须回读确认（只 cp 不重启/不核对等于没回滚）")
 	plan := builder.build()
 	result := ifaceSetResult{Plan: plan, Warnings: warnings}
-	r.recordPlan(&result, "系统 DNS 配置", request.DryRun)
+	// dnsSet 没有可执行 argv：改 DNS 需要写 /etc 或 `resolvectl dns`（后者内核未开放写形状），
+	// 本版本无法代执行。apply=true 时如实返回 E_UNSUPPORTED（见 applyOrRecord 第 1 分支），
+	// 而不是伪造 applied。
+	r.applyOrRecord(&result, "系统 DNS 配置", request.DryRun, request.Apply, executeTarget{})
 	return result, nil
 }
 
-// recordPlan 把计划登记进账本（dry_run 为 true 时不登记）。
+// executeTarget 是一次真实执行需要的回读信息。
 //
-// dry_run 默认值：**当前版本写动作无法执行**，所以缺省按 true 处理（只出计划不记账本），
-// 但用户显式传 dry_run=false 时会记账本——因为用户可能真的要照着计划手工执行，
-// 那就该留下"面板在什么时候建议过什么变更"的痕迹。
-func (r *Runtime) recordPlan(result *ifaceSetResult, summary string, dryRun *bool) {
-	if result.Plan.Blocked && result.Plan.Action == "" {
-		return // 幂等/无变化的结果不需要记账本
-	}
-	shouldRecord := dryRun != nil && !*dryRun
-	if !shouldRecord {
+// 为什么把回读参数与计划分开传：Verify 步骤既进计划（给人看）也进执行（真判定），
+// 但执行时的回读判定函数不是可序列化的，不能塞进 ChangePlan。分开传能保证
+// 计划里显示的回读命令与实际执行的完全一致（都来自同一对 argv/check）。
+type executeTarget struct {
+	verifyArgv  []string
+	verifyCheck func([]byte) bool
+}
+
+// applyOrRecord 是写动作的统一出口：要么真实执行并记 applied/failed，要么只出计划记 planned。
+//
+// 这是账本「不说谎」的唯一实现点，三条规则：
+//
+//  1. dry_run 缺省（nil）或 true → **不执行**，不记账本（演练不污染账本）；
+//  2. dry_run=false 但 apply 未显式要求 → 只记 planned 计划，不执行（避免"以为只是
+//     去掉演练标记、结果网络被改了"）——执行必须显式 apply=true；
+//  3. apply=true → 真实执行，**账本状态由真实结果决定**：回读确认 → applied，
+//     任一步失败 → failed（带 stderr 与失败步）。
+//
+// 为什么 apply 与 dry_run=false 要分开：dry_run=false 的语义是"这次不是演练，请留痕"，
+// 旧版本据此记账本；若把它直接等同于"执行"，就成了「用户只想去掉演练标记、
+// 结果网络被改了」。执行是独立的高危意图，必须显式声明。
+func (r *Runtime) applyOrRecord(result *ifaceSetResult, summary string, dryRun *bool, apply bool, target executeTarget) {
+	record := dryRun != nil && !*dryRun
+	if apply {
+		if !hasExecutableApply(result.Plan) {
+			// 没有可执行 argv（只有后端持久化步骤）：不执行，如实说明为什么。
+			result.Plan.Execution = ExecutionResult{
+				Attempted: false,
+				Error:     "该计划没有可执行的结构化 argv（仅后端持久化步骤），本版本无法代执行",
+				ErrorCode: "E_UNSUPPORTED",
+				Hint:      "请按计划里的 backend 步骤手工执行；打通需内核按 ADR-0073 扩展形状（见 unblock_hint）",
+			}
+			if record {
+				result.journalResult(r.recordPlan(&result.Plan, summary, ChangeStatePlanned, nil))
+			}
+			return
+		}
+		execution := r.executePlan(result.Plan, target.verifyArgv, target.verifyCheck)
+		result.Plan.Execution = execution
+		result.Plan.Mode = PlanModeApply
+		state := ChangeStateApplied
+		if !execution.Verified {
+			state = ChangeStateFailed
+		}
+		if record {
+			result.journalResult(r.recordPlan(&result.Plan, summary, state, &execution))
+		}
 		return
+	}
+	if record {
+		result.journalResult(r.recordPlan(&result.Plan, summary, ChangeStatePlanned, nil))
+	}
+}
+
+// journalResult 把账本写入结果落到结果体（失败必须可见，不静默）。
+func (result *ifaceSetResult) journalResult(err error) {
+	if err == nil {
+		result.JournalRecorded = true
+		return
+	}
+	result.JournalRecorded = false
+	result.JournalError = err.Error()
+	result.Warnings = append(result.Warnings,
+		"变更账本写入失败（"+err.Error()+"）：本次变更未留痕，请勿据此认为已记录")
+}
+
+// hasExecutableApply 报告计划里是否有带 argv 的 apply 步骤（决定能否真执行）。
+func hasExecutableApply(plan ChangePlan) bool {
+	for _, step := range plan.Steps {
+		if step.Phase == "apply" && len(step.Argv) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// addressVerify 返回地址回读用的 argv 与判定函数。
+//
+// 判定口径：回读的 `ip -j addr show dev X` 里必须真的出现「目标地址 + 目标前缀」。
+// 只比地址不比前缀是错的：`10.0.0.5/24` 与 `10.0.0.5/32` 在面板上看起来一样，
+// 但后者会让整个网段不可达。
+func addressVerify(ipPath, iface, cidr string) ([]string, func([]byte) bool) {
+	if ipPath == "" {
+		return nil, nil
+	}
+	argv := []string{ipPath, "-j", "addr", "show", "dev", iface}
+	address, bits, _ := cutCIDR(cidr)
+	return argv, func(out []byte) bool {
+		return jsonHasAddr(out, address, bits)
+	}
+}
+
+// routeVerify 返回路由回读用的 argv 与判定函数。
+func routeVerify(ipPath, dst string) ([]string, func([]byte) bool) {
+	if ipPath == "" {
+		return nil, nil
+	}
+	argv := []string{ipPath, "-j", "route", "show"}
+	target := dst
+	return argv, func(out []byte) bool {
+		return jsonHasRoute(out, target)
+	}
+}
+
+// pickNonEmpty 返回第一个非空值（回滚命令拼接用）。
+func pickNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// restoreAddrs 返回恢复用的地址串（多地址时取第一个；无地址返回空串）。
+func restoreAddrs(iface Iface) string {
+	if len(iface.Addrs) == 0 {
+		return ""
+	}
+	return iface.Addrs[0].CIDR
+}
+
+// recordPlan 把计划登记进账本，state 由调用方按**真实结果**给出。
+//
+// 这是账本诚实性的关键改动：旧实现的签名里根本没有 state 参数，恒写 planned，
+// 于是「真执行失败」与「只出了计划」在账本里长得一模一样。现在 state 必须显式传入，
+// 且只允许三态之一（planned / applied / failed），并带上执行证据。
+//
+// 返回 error 而不是吞掉：账本写不进去意味着「改了但查无此事」，那是静默失败，
+// 必须让调用方把它变成 result.JournalError 与警告。
+func (r *Runtime) recordPlan(plan *ChangePlan, summary, state string, execution *ExecutionResult) error {
+	if plan.Action == "" {
+		return nil // 幂等/无变化的结果不需要记账本
+	}
+	switch state {
+	case ChangeStatePlanned, ChangeStateApplied, ChangeStateFailed:
+	default:
+		// 未知状态不落账：账本里的 state 必须是闭集，否则下游按状态过滤会漏。
+		// 直接报错而不是"改写成一个猜测值"——改写成 applied 就是说谎。
+		return fmt.Errorf("内部错误：账本 state=%q 不在 planned/applied/failed 闭集内", state)
 	}
 	r.planMu.Lock()
 	defer r.planMu.Unlock()
@@ -592,23 +855,36 @@ func (r *Runtime) recordPlan(result *ifaceSetResult, summary string, dryRun *boo
 		TS:              r.now().Format(time.RFC3339),
 		Summary:         summary,
 		Plugin:          "network",
-		Action:          result.Plan.Action,
-		Target:          result.Plan.Target,
-		Before:          result.Plan.Before,
-		After:           result.Plan.After,
-		State:           ChangeStatePlanned,
-		Reversible:      result.Plan.RollbackCommand != "",
-		RollbackCommand: result.Plan.RollbackCommand,
-		HostPaths:       result.Plan.HostPaths,
+		Action:          plan.Action,
+		Target:          plan.Target,
+		Before:          plan.Before,
+		After:           plan.After,
+		State:           state,
+		Reversible:      plan.RollbackCommand != "",
+		RollbackCommand: plan.RollbackCommand,
+		HostPaths:       plan.HostPaths,
+		Blocked:         plan.Blocked,
+		BlockedReason:   plan.BlockedReason,
 	}
-	if err := r.journal.Append(entry); err != nil {
-		result.JournalRecorded = false
-		result.JournalError = err.Error()
-		result.Warnings = append(result.Warnings,
-			"变更账本写入失败（"+err.Error()+"）：计划未留痕，请勿据此执行")
-		return
+	if execution != nil {
+		entry.Executed = execution.Attempted
+		entry.Verified = execution.Verified
+		if execution.Error != "" {
+			entry.Error = execution.Error
+		}
+		entry.FailedStep = firstFailedStep(execution.Steps)
 	}
-	result.JournalRecorded = true
+	return r.journal.Append(entry)
+}
+
+// firstFailedStep 返回第一条失败步骤的可读描述（无失败返回空串）。
+func firstFailedStep(steps []ExecutedStep) string {
+	for _, step := range steps {
+		if step.Error != "" {
+			return "argv=" + joinArgv(step.Argv) + " stderr=" + step.Stderr
+		}
+	}
+	return ""
 }
 
 // validateIfaceName 校验网卡名。

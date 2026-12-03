@@ -216,8 +216,25 @@ func TestManagementIfaceEnvVarOverrides(t *testing.T) {
 	ifaces := []netop.Iface{{Name: "eth9"}, {Name: "eth0"}}
 	routes := []netop.Route{{Default: true, Dev: "eth0", Metric: 100, Family: netop.FamilyIPv4}}
 	name, source := r.DetectManagementForTest(ifaces, routes)
-	if name != "eth9" || source != netop.ManagementSourceSSH {
+	// 指认来自环境变量，依据必须是 management_iface 而不是 ssh_connection：
+	// 两者都是"判定成功"，但排障时来源决定该去查哪一层（环境变量配错 vs SSH 连接异常）。
+	if name != "eth9" || source != netop.ManagementSourceEnv {
 		t.Fatalf("环境变量指认未生效: name=%q source=%q", name, source)
+	}
+}
+
+// TestManagementIfaceEnvVarUnknownIface 验证指认了不存在的网卡时不猜、直接判 unknown。
+//
+// 旧实现会静默退到默认路由，导致面板显示一张"看起来判定成功"的其它网卡——
+// 运维以为指认生效、实际按默认路由判，这是最危险的静默降级。
+func TestManagementIfaceEnvVarUnknownIface(t *testing.T) {
+	r := newRuntime(t)
+	t.Setenv("KORE_NETWORK_MANAGEMENT_IFACE", "eth-does-not-exist")
+	ifaces := []netop.Iface{{Name: "eth0"}, {Name: "eth1"}}
+	routes := []netop.Route{{Default: true, Dev: "eth0", Metric: 100, Family: netop.FamilyIPv4}}
+	name, source := r.DetectManagementForTest(ifaces, routes)
+	if name != "" || source != netop.ManagementSourceUnknown {
+		t.Fatalf("指认不存在的网卡时应判 unknown，实际 name=%q source=%q", name, source)
 	}
 }
 

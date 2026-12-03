@@ -2,10 +2,11 @@
 // 读取与配置计划。
 //
 // 真实执行面：`ip` / `ss` / `resolvectl` 的只读探测由插件进程以低权 uid 直接 exec；
-// 写操作（改地址/改路由/改 DNS/启停网卡）产出完整可复核计划（原值→新值→备份→
-// 应用→回读→回滚），但不自动执行——当前 kore 内核 root-action 形状表（ADR-0022）
-// 不含 ip/nmcli/netplan/networkctl。断网保护：任何可能切断管理通道的操作都必须
-// 强确认（confirm 令牌 + 管理网卡判定），判不出管理口时额外要求 force。
+// 写操作（改地址/改路由/启停网卡）产出完整可复核计划，并在显式 apply 时优先经内核
+// root-action 通道执行（ADR-0073 已为 ip addr/route/link 提供 Tail），执行后必须回读。
+// DNS 写形状仍把 iface 放在声明段，运行期 iface 不可传，因此 dns.set 保持计划/UNSUPPORTED。
+// 断网保护：任何可能切断管理通道的操作都必须强确认（confirm 令牌 + 管理网卡判定），
+// 判不出管理口时额外要求 force。
 //
 // 协议面（kore.plugin.v1）：UDS → kore.hello 握手 → 会话循环读 request、
 // 按 method 分发并回 response；stdout 留给协议，日志一律写 stderr。
@@ -40,6 +41,8 @@ func run(logger *slog.Logger) error {
 		Capabilities: cfg.capabilities,
 		StateDir:     cfg.stateDir,
 		Version:      cfg.version,
+		RootAction:   rootActionFunc(),
+		Root:         func() bool { return os.Geteuid() == 0 },
 	})
 	if err := cfg.applySettings(runtime); err != nil {
 		return fmt.Errorf("应用插件配置失败: %w", err)

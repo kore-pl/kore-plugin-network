@@ -220,6 +220,8 @@ func newRuntime(t *testing.T, fixture *fixtureRunner, capabilities ...string) *R
 		StateDir:     t.TempDir(),
 		Version:      "0.1.0",
 		Now:          fixture.clock,
+		// 测试用 fake runner 模拟 root 直跑；生产由 main 注入 os.Geteuid。
+		Root: func() bool { return true },
 	})
 }
 
@@ -466,11 +468,11 @@ func TestIfaceSetRequiresConfirmForManagement(t *testing.T) {
 	if !result.Plan.RequiresConfirm {
 		t.Fatal("高风险计划应 RequiresConfirm")
 	}
-	if !result.Plan.Blocked {
-		t.Fatal("当前版本写动作应标记 blocked（形状表缺 ip/netplan/nmcli）")
+	if result.Plan.Blocked {
+		t.Fatal("kore HEAD 已开放 ip 形状，写动作不应再被标记 blocked")
 	}
-	if result.Plan.BlockedReason == "" || result.Plan.UnblockHint == "" {
-		t.Fatalf("blocked 说明不完整: %+v", result.Plan)
+	if result.Plan.UnblockHint == "" {
+		t.Fatalf("形状说明不完整: %+v", result.Plan)
 	}
 	if result.Plan.RollbackCommand == "" {
 		t.Fatal("计划缺回滚命令")

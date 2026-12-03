@@ -6,20 +6,6 @@ import (
 	"strings"
 )
 
-// planBlockedReason 是当前版本写动作不可自动执行的原因（机器码 + 人话）。
-//
-// 这是**诚实披露**，不是占位：kore 内核的 root-action 受控形状表（ADR-0022）
-// 只有 13 个命令，`ip` / `nmcli` / `netplan` / `networkctl` 都不在其中。
-// 插件进程自己是低权 uid，不能直接改网络配置。
-const planBlockedReason = "E_UNSUPPORTED: 当前 kore 内核的 root-action 受控命令形状表（ADR-0022）不含 ip / nmcli / netplan / networkctl，" +
-	"网络写动作无法经提权通道执行；插件进程自身是低权 uid（kore-network），不得自行 sudo 或改 /etc"
-
-// planUnblockHint 是打通写动作需要什么。
-const planUnblockHint = "三种落地方式（按推荐顺序）：" +
-	"① 由 kore 侧按 ADR-0022 新增受控命令形状（ip addr/route、nmcli connection modify、netplan apply），发新 SDK 后本插件收窄 requires_kore 即可直接调用；" +
-	"② 手动执行本计划里的 apply 步骤（每步都给了可粘贴命令与回读校验）；" +
-	"③ systemd-networkd 场景可改走 file_write 类目写 /etc/systemd/network/*.network（需 ADR-0052 新增 category）。"
-
 // 备份目录（安装目录内 → 零侵入）与宿主配置路径。
 const (
 	// BackupSubdir 是插件状态目录下的备份子目录名。
@@ -40,20 +26,74 @@ type planBuilder struct {
 }
 
 // newPlan 初始化一个计划。
+//
+// blocked 结论**不再恒定 true**：它由具体动作与内核形状表的对齐结果决定
+// （见 shape.go 的 kernelShapeStatus）。为什么改：旧实现把「写动作不可执行」
+// 写死成常量，一旦内核补了形状，这个常量就会继续说谎；而恒定 false 又说谎得更早。
+//
+// 真正的结论只有两处来源：
+//  1. 内核受控形状表是否覆盖该语句且能接收运行时目标值（kernelShapeStatus）；
+//  2. 计划是否提供了可回滚方式（build 里的兜底判定）。
+//
+// 本版本的写动作走插件侧 iproute2 直写路径（见 execute.go），该路径能否执行取决于
+// 进程是否有 CAP_NET_ADMIN——那是**运行时**事实，不能写进静态计划，所以这里按
+// 「形状层」结论置 blocked，并如实给出 mode=apply 时的真实执行结果。
 func newPlan(action, backend, target string) *planBuilder {
+	status := kernelShapeStatus(action)
 	return &planBuilder{plan: ChangePlan{
 		Action:  action,
 		Backend: backend,
 		Target:  target,
 		Steps:   make([]PlanStep, 0, 8),
-		// 三种落地方式里没有任何一种在本版本可用 → 恒为 blocked。
-		Blocked:       true,
-		BlockedReason: planBlockedReason,
-		UnblockHint:   planUnblockHint,
+		// 形状层结论：能否经内核通道接收用户目标值。
+		Blocked:       !status.ShapeAcceptsValues,
+		BlockedReason: blockedReasonFor(status),
+		UnblockHint:   unblockHintFor(action),
+		Mode:          PlanModePlan,
+		KernelShape: KernelShapeStatus{
+			Command:            status.Command,
+			Statement:          status.Statement,
+			ShapeExists:        status.ShapeExists,
+			ShapeAcceptsValues: status.ShapeAcceptsValues,
+			Conclusion:         status.Conclusion,
+		},
 	}}
 }
 
-// step 追加一步。
+// argv 追加一步并同时记录结构化 argv。
+//
+// 计划里的每一步都要能被执行面原样使用（见 execute.go）：字符串命令只给人看，
+// argv 才是真执行/真校验的载体。二者必须同源，否则「计划说要跑 A、实际跑了 B」。
+func (b *planBuilder) argv(phase string, argv []string, needsRoot bool, note string) *planBuilder {
+	command := joinArgv(argv)
+	b.plan.Steps = append(b.plan.Steps, PlanStep{
+		Phase: phase, Command: command, Argv: append([]string(nil), argv...),
+		NeedsRoot: needsRoot, Note: note,
+	})
+	return b
+}
+
+// exec 追加一步「可经内核 root-action 通道执行」的 argv。
+//
+// declared 是安装期声明的固定 argv（必须匹配内核形状的 Tokens），appended 是
+// 运行期受控参数（必须逐位匹配该动作的 Tail）。Command/Argv 都按 declared+appended
+// 生成，保证「计划展示的命令」与「通道实际执行的参数」同源。
+func (b *planBuilder) exec(phase, actionID string, declared, appended []string, needsRoot bool, note string) *planBuilder {
+	full := make([]string, 0, len(declared)+len(appended))
+	full = append(full, declared...)
+	full = append(full, appended...)
+	b.plan.Steps = append(b.plan.Steps, PlanStep{
+		Phase: phase, Command: joinArgv(full), Argv: full,
+		RootActionID: actionID, RootArgs: append([]string(nil), appended...),
+		NeedsRoot: needsRoot, Note: note,
+	})
+	return b
+}
+
+// step 追加一步（仅给人看的命令，无结构化 argv）。
+//
+// 不是所有步骤都是单条可执行 argv：例如「编辑 yaml 的某段」这类步骤本质是
+// 给人看的说明，硬造 argv 会给出错误承诺。这类步骤用 step，可执行步骤用 argv。
 func (b *planBuilder) step(phase, command string, needsRoot bool, note string) *planBuilder {
 	b.plan.Steps = append(b.plan.Steps, PlanStep{
 		Phase: phase, Command: command, NeedsRoot: needsRoot, Note: note,
@@ -118,10 +158,25 @@ func (b *planBuilder) build() ChangePlan {
 	}
 	if b.plan.RollbackCommand == "" {
 		// 拿不出回滚方式的写动作不允许进计划（ADR-0023 精神：可回滚才可执行）。
+		// 注意：这里**不改 Blocked 的形状层含义**，只补充原因——
+		// 把「缺回滚」伪装成「形状缺失」会让排障方向错误。
+		b.plan.Blocked = true
 		b.plan.BlockedReason = b.plan.BlockedReason +
 			"；另外本计划缺少回滚命令，按零侵入规范不允许执行"
 	}
 	return b.plan
+}
+
+// joinArgv 把 argv 渲染成可粘贴的命令行（仅供展示）。
+//
+// 真执行走 PlanStep.Argv，不经 shell，因此没有引号被解释的注入面；
+// 这里加引号只为让用户看到的值不被空格切碎。
+func joinArgv(argv []string) string {
+	parts := make([]string, 0, len(argv))
+	for _, token := range argv {
+		parts = append(parts, quote(token))
+	}
+	return strings.Join(parts, " ")
 }
 
 // quote 把参数包成可安全粘贴的 POSIX 单引号形式。

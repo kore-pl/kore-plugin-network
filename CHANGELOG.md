@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0 (2026-12-04)
+
+### feat / 写路径接入内核 root-action（minor）
+
+- feat(root-action): `ifaceSet` / `ifaceUp` / `ifaceDown` / `routeAdd` / `routeDelete` 在显式 `apply=true` 时优先经内核受控通道执行 `ip addr/route/link`，动作 id 与 `info.json` 的 6 条 `root_actions` 逐字一致
+- feat(回读): 执行后仍用 `ip -j addr/route show` 回读，回读不符记 `E_UPSTREAM`/failed，不把「退出 0」当生效
+- feat(执行分派): 通道缺失且进程非 root 时如实 `E_NEED_ROOT`；有通道但参数组合不可表达（无网关/带 metric 的 route add、via/metric 的 route del）时如实 `E_UNSUPPORTED`；仅 root 进程（测试/救援）退回直接 exec
+- fix(形状结论): 按 kore HEAD 重写 `shape.go`——`ip addr/route/link` 已有 Tail，旧版「全部无 Tail / link set 无形状」结论过期；`dnsSet` 仍因 iface 在声明段而阻塞，unblock_hint 精确指向 `{lit("dns")} + Tail [iface, serverList]`
+- fix(并发/边界): 补齐 `tests/boundary` 的 WIP 编译问题（`netop.FamilyIPv4/6` 限定、IPv6 路由 JSON 参数），保持既有边界用例可通过
+- chore: 版本 `0.1.0 → 0.2.0`，`requires_kore` 提升到 `>=0.1.15 <0.2.0`；新增 6 条 root_actions
+
 ## 0.1.0 (2026-12-01)
 
 ### 新增（网络管理核心能力面）

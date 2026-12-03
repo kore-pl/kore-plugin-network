@@ -197,5 +197,114 @@ func (healthyRunner) Run(argv []string) ([]byte, []byte, error) {
 	return nil, nil, nil
 }
 
+// TestApplyFaultRecordsFailed 验证真实执行路径上的故障被记成 failed，绝不伪装 applied。
+//
+// 这是 0.1.1 账本诚实性的关键判据：旧版本写动作不执行，故障测试只覆盖读方法；
+// 现在有了 apply 路径，若它在故障下把账本记成 applied，就是"明明失败却说成功"。
+//
+// 用 hybridRunner：读面返回合法 `ip -j addr`，写面（`ip link set`）注入故障。
+// 若读面也故障，方法会在校验阶段就失败，根本走不到 executePlan——那样测不到要点。
+func TestApplyFaultRecordsFailed(t *testing.T) {
+	for _, kind := range []netop.FaultKind{netop.FaultKill, netop.FaultTimeout, netop.FaultDisk, netop.FaultCgroup} {
+		t.Run(string(kind), func(t *testing.T) {
+			r := newHybridRuntime(t, kind)
+			no := false
+			raw, perr := r.Call("network.ifaceUp", marshal(t, map[string]any{
+				"iface": "lo", "apply": true, "dry_run": no, "confirm": "tok", "force": true,
+			}))
+			if perr != nil {
+				t.Fatalf("apply 故障不该变成协议错误（结论应放进 execution）: %+v", perr)
+			}
+			var result struct {
+				Plan struct {
+					Mode      string `json:"mode"`
+					Execution struct {
+						Attempted bool   `json:"attempted"`
+						Applied   bool   `json:"applied"`
+						Verified  bool   `json:"verified"`
+						Error     string `json:"error"`
+						ErrorCode string `json:"error_code"`
+					} `json:"execution"`
+				} `json:"plan"`
+			}
+			if err := json.Unmarshal(raw, &result); err != nil {
+				t.Fatalf("解析结果: %v", err)
+			}
+			if !result.Plan.Execution.Attempted {
+				t.Fatal("apply=true 必须 attempted=true")
+			}
+			if result.Plan.Execution.Applied || result.Plan.Execution.Verified {
+				t.Fatalf("%s 故障下不应 applied/verified: %+v", kind, result.Plan.Execution)
+			}
+			if result.Plan.Execution.Error == "" || result.Plan.Execution.ErrorCode == "" {
+				t.Fatalf("%s 故障下必须给出 error + error_code: %+v", kind, result.Plan.Execution)
+			}
+			// 账本必须是 failed —— 这是"不说谎"的最终判据。
+			entries, _, err := netop.NewChangeJournalForTest(r.StateDir()).ReadForTest(0)
+			if err != nil {
+				t.Fatalf("读账本失败: %v", err)
+			}
+			if len(entries) != 1 {
+				t.Fatalf("应有 1 条账本，实际 %d", len(entries))
+			}
+			if entries[0].State != "failed" {
+				t.Fatalf("%s 故障下账本 state=%q，必须是 failed（applied 就是说谎）",
+					kind, entries[0].State)
+			}
+			if entries[0].FailedStep == "" {
+				t.Fatal("failed 条目应带失败步证据（argv + stderr）")
+			}
+		})
+	}
+}
+
+// hybridRunner 读面返回合法数据、写面注入故障，覆盖 apply 执行路径的故障处理。
+type hybridRunner struct {
+	kind netop.FaultKind
+}
+
+// Run 对读命令返回最小合法 JSON，对 `ip link set` 返回注入故障。
+func (h hybridRunner) Run(argv []string) ([]byte, []byte, error) {
+	joined := strings.Join(argv, " ")
+	switch {
+	case strings.Contains(joined, "link set"):
+		return nil, []byte("注入故障"), netop.NewFaultError(h.kind, "ip link set 执行面故障")
+	case strings.Contains(joined, "-j addr show"):
+		return []byte(`[{"ifindex":1,"ifname":"lo","flags":["LOOPBACK","UP"],"mtu":65536,` +
+			`"operstate":"UNKNOWN","link_type":"loopback","address":"00:00:00:00:00:00",` +
+			`"addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8,"scope":"host","label":"lo"}]}]`), nil, nil
+	case strings.Contains(joined, "-j route show"):
+		return []byte(`[]`), nil, nil
+	case strings.Contains(joined, "-j -6 route show"):
+		return []byte(`[]`), nil, nil
+	}
+	return nil, nil, nil
+}
+
+// newHybridRuntime 构造带指定故障类别的 hybrid 执行面。
+func newHybridRuntime(t *testing.T, kind netop.FaultKind) *netop.Runtime {
+	t.Helper()
+	for _, name := range []string{"KORE_NETWORK_MANAGEMENT_IFACE", "KORE_MANAGEMENT_IFACE", "SSH_CONNECTION"} {
+		t.Setenv(name, "")
+	}
+	return netop.New(netop.Options{
+		Capabilities: []string{"system:admin", "system:read"},
+		Runner:       hybridRunner{kind: kind},
+		Resolve:      func(name string) (string, bool) { return "/usr/sbin/" + name, true },
+		ReadFile:     func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		StateDir:     t.TempDir(),
+	})
+}
+
+// marshal 把参数序列化为 JSON（避免手写长字符串出错）。
+func marshal(t *testing.T, value any) json.RawMessage {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("序列化参数失败: %v", err)
+	}
+	return data
+}
+
 // 确保 pluginapi 被引用（错误码常量口径一致）。
 var _ = pluginapi.E_UPSTREAM

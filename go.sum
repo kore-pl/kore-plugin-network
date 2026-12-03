@@ -1,2 +1,4 @@
 github.com/pengtang1024/kore/pkg/pluginapi v0.1.4 h1:HHkbcv41FyuTUuJGaWHLo6an97cBnLuRaELn/wDAwSo=
 github.com/pengtang1024/kore/pkg/pluginapi v0.1.4/go.mod h1:yg6DLNEISL1kqt4tlppm2xICAaTb42zcsX1MKk8SAvU=
+github.com/pengtang1024/kore/pkg/pluginapi v0.5.0 h1:DQ5RqLfgz4QFJFQHpIqgEbu+HDgMRSHEH3SYJeyMenQ=
+github.com/pengtang1024/kore/pkg/pluginapi v0.5.0/go.mod h1:yg6DLNEISL1kqt4tlppm2xICAaTb42zcsX1MKk8SAvU=

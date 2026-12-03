@@ -6,10 +6,12 @@ kore 的网络管理插件：**网卡 / 地址 / 路由 / DNS / 监听端口 / �
 读面直接 exec 非特权命令（`ip` / `ss` / `resolvectl`），由插件进程以自己的低权 uid 执行；
 写面产出完整可复核的执行计划（原值 → 新值 → 备份 → 应用 → 回读 → 回滚），并做断网保护。
 
-> **诚实披露（重要）**：当前 kore 内核的 root-action 受控命令形状表（[ADR-0022](https://github.com/kore-pl/kore/blob/main/docs/DECISIONS/0022-root-command-shapes.md)）
-> 只有 13 个命令，**不含 `ip` / `nmcli` / `netplan` / `networkctl`**。因此本版本的写动作
-> （`ifaceSet` / `ifaceUp` / `ifaceDown` / `routeAdd` / `routeDelete` / `dnsSet`）**不会自动执行**，
-> 而是返回带 `blocked:true` 的完整计划 + 可粘贴命令 + 回滚步骤。插件进程不自行 sudo、不改 `/etc`。
+> **执行面（0.2.0）**：kore HEAD（pluginapi v0.5.0）已为 `ip addr replace|add`、
+> `ip route add|replace|del`、`ip link set dev <iface> up|down` 提供 Tail。写动作在显式
+> `apply=true` 时**优先经内核 root-action 通道执行**，执行后回读 `ip -j addr/route show`，
+> 回读不符即记 failed；插件进程不自行 sudo、不改 `/etc`。`route add` 的无网关/带 metric
+> 组合、`route del` 的 via/metric 不在形状内，会如实返回 `E_UNSUPPORTED`。
+> `dnsSet` 仍是计划/`E_UNSUPPORTED`：`resolvectl dns` 的 iface 在声明 argv，运行期 iface 传不进去。
 > **读面全真**：网卡、路由、DNS、监听端口、连通性都是真实探测，不是占位数据。
 
 ## 协议方法（kore.plugin.v1）

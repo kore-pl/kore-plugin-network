@@ -39,8 +39,16 @@ type ssEntry struct {
 //     倒数第二列是本地地址:端口，倒数第一列是对端地址:端口。
 //   - **低权下 -p 只显示同 uid 的进程**，所以进程列可能为空——这不是 bug，
 //     结果里的 attributable 字段负责把这个事实告诉前端。
-func parseSS(text string) []Listener {
-	listeners := make([]Listener, 0, 64)
+//
+// 截断口径：返回的 listeners 条数**不超过** maxListeners，第二个返回值表示
+// 「还有被丢弃的有效行」。两个值必须一起看：只限容不标注就等于把截断伪装成
+// 完整列表，运维会据此误判「这个端口没在监听」。
+//
+// 为什么由解析器负责判定而不是让调用方比长度：调用方拿到的一定是 ≤ 上限的切片，
+// 它无法区分「上游正好 2000 条」和「上游 3000 条被切到 2000 条」——这正是
+// 0.1.0 的缺陷所在（portListen 里 `len(listeners) > maxListeners` 永不成立）。
+func parseSS(text string) (listeners []Listener, truncated bool) {
+	listeners = make([]Listener, 0, 64)
 	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
@@ -92,12 +100,14 @@ func parseSS(text string) []Listener {
 			PID:     pid,
 		}
 		listener.Exposed = listener.Scope == ScopeAny
-		listeners = append(listeners, listener)
 		if len(listeners) >= maxListeners {
-			break
+			// 已经攒满上限：本条有效行放不下，说明上游确实超限——
+			// 立刻标注截断并停止解析（不继续扫完整个 ss 输出，超大表不值得）。
+			return listeners, true
 		}
+		listeners = append(listeners, listener)
 	}
-	return listeners
+	return listeners, false
 }
 
 // splitHostPortLoose 切分 ss 的 "地址:端口"。

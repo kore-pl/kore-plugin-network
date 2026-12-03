@@ -355,7 +355,7 @@ type NetStatusResult struct {
 	Hint      string `json:"hint,omitempty"`
 }
 
-// PlanStep 是执行计划里的一步：给人看的命令 + 说明。
+// PlanStep 是执行计划里的一步：给人看的命令 + 说明 + 结构化 argv。
 //
 // 计划不是装饰：用户要能照着它在宿主上复核/手工执行，所以每条命令都是
 // **完整可粘贴的 argv 拼接**（不含 shell 元字符），并且注明是否需要 root。
@@ -364,6 +364,19 @@ type PlanStep struct {
 	Phase string `json:"phase"`
 	// Command 是可读命令（空格拼接的 argv；参数已按 POSIX 单引号转义）。
 	Command string `json:"command"`
+	// Argv 是该步的**结构化** argv（不含 shell 引号）。
+	//
+	// 为什么计划要带 argv 而不只是可读命令行：仅凭字符串无法判断这条命令
+	// 是否落在内核受控形状内，也无法在真机上安全执行（要重新切分字符串，
+	// 引号/空格立刻失真）。结构化 argv 让「形状对齐测试」与「真机验证执行」
+	// 用同一份数据，避免两套表示漂移。
+	// 空数组表示该步不是可执行 argv（例如注释型步骤、多命令组合步骤）。
+	Argv []string `json:"argv,omitempty"`
+	// RootActionID 是该步对应的内核 root-action 动作 id（空表示形状层不可表达，
+	// 只能 root 直跑或手工执行）。
+	RootActionID string `json:"root_action_id,omitempty"`
+	// RootArgs 是传给 root-action 的受控追加参数（落在该动作的 Tail 上）。
+	RootArgs []string `json:"root_args,omitempty"`
 	// NeedsRoot 表示该步需要 root。
 	NeedsRoot bool `json:"needs_root"`
 	// Note 是这一步做什么 / 失败了怎么办。
@@ -409,6 +422,76 @@ type ChangePlan struct {
 	BlockedReason string `json:"blocked_reason"`
 	// UnblockHint 是打通它需要什么（给人话，不承诺"马上支持"）。
 	UnblockHint string `json:"unblock_hint"`
+	// Mode 是本次是「只出计划」还是「真执行」：plan / apply。
+	Mode string `json:"mode"`
+	// KernelShape 描述本动作在内核受控形状表里的对齐情况（见 shape.go）。
+	KernelShape KernelShapeStatus `json:"kernel_shape"`
+	// Execution 是真实执行的结果与回读证据（Mode=plan 时 Attempted=false）。
+	Execution ExecutionResult `json:"execution"`
+}
+
+// 计划模式。
+const (
+	// PlanModePlan 只产计划，不执行（默认）。
+	PlanModePlan = "plan"
+	// PlanModeApply 真实执行并回读校验。
+	PlanModeApply = "apply"
+)
+
+// KernelShapeStatus 是一个动作与内核受控形状表（ADR-0022 / ADR-0073）的对齐结论。
+//
+// 为什么要把它放进结果：写动作能不能落地，唯一判据是「内核是否接受这条 argv 形状」。
+// 把它显式化之后，面板与运维看到的不是一句笼统的 E_UNSUPPORTED，而是
+// 「形状存在但无 Tail 追加面」/「形状根本不存在」这种可执行结论。
+type KernelShapeStatus struct {
+	// Command 是形状表里的命令名（ip / nmcli / resolvectl / netplan / networkctl）。
+	Command string `json:"command"`
+	// Statement 是本动作需要的那条语句（如 `addr replace <cidr> dev <iface>`）。
+	Statement string `json:"statement"`
+	// ShapeExists 表示该形状在当前内核里存在。
+	ShapeExists bool `json:"shape_exists"`
+	// ShapeAcceptsValues 表示该形状能否接收**运行时目标值**（即是否带 Tail 追加面，
+	// 或参数位本来就允许任意合法值）。
+	ShapeAcceptsValues bool `json:"shape_accepts_values"`
+	// Conclusion 是人话结论。
+	Conclusion string `json:"conclusion"`
+}
+
+// ExecutedStep 是真实执行过的一步的证据。
+type ExecutedStep struct {
+	Phase string `json:"phase"`
+	// Argv 是实际执行的 argv（与计划的 PlanStep.Argv 同源，可逐字核对）。
+	Argv []string `json:"argv"`
+	// ExitCode 是真实退出码。
+	ExitCode int `json:"exit_code"`
+	// Stdout / Stderr 是截断后的输出（排障用）。
+	Stdout string `json:"stdout,omitempty"`
+	Stderr string `json:"stderr,omitempty"`
+	// Error 非空表示该步失败。
+	Error string `json:"error,omitempty"`
+}
+
+// ExecutionResult 是一次真实执行的完整证据。
+//
+// 判据：Applied 只有在 apply 步退出 0 **且** 回读确认生效时才是 true。
+// "命令退出 0" 不等于 "配置生效"——例如 `ip addr add` 在地址已存在时报
+// "File exists"（非 0），而 `ip addr replace` 可能成功但被后端覆盖。
+type ExecutionResult struct {
+	// Attempted 表示是否真的尝试执行（Mode=plan 时恒为 false）。
+	Attempted bool `json:"attempted"`
+	// Applied 表示执行成功且回读确认生效。
+	Applied bool `json:"applied"`
+	// Verified 表示回读校验通过。
+	Verified bool `json:"verified"`
+	// Steps 是逐步执行证据（含失败步）。
+	Steps []ExecutedStep `json:"steps"`
+	// ReadBack 是回读的原始输出（`ip -j addr show dev X` 等）。
+	ReadBack string `json:"read_back,omitempty"`
+	// Error / ErrorCode 是失败原因。
+	Error     string `json:"error,omitempty"`
+	ErrorCode string `json:"error_code,omitempty"`
+	// Hint 是失败后的可操作建议。
+	Hint string `json:"hint,omitempty"`
 }
 
 // ChangeEntry 是一条「用户批准的宿主变更」账本记录（ADR-0023 §3.4 / §3.5 #3）。
@@ -424,7 +507,8 @@ type ChangeEntry struct {
 	Target  string `json:"target"`
 	Before  string `json:"before,omitempty"`
 	After   string `json:"after,omitempty"`
-	// State 是条目状态：planned / applied / failed。
+	// State 是条目状态：planned / applied / failed。**必须真实**：applied 只有在
+	// 真实执行且回读确认生效时才是，failed 只有在真实执行但失败时才是。
 	State string `json:"state"`
 	// Reversible 表示有结构化回滚方式。
 	Reversible bool `json:"reversible"`
@@ -435,4 +519,14 @@ type ChangeEntry struct {
 	HostPaths []string `json:"host_paths,omitempty"`
 	// Error 是失败原因（state=failed 时）。
 	Error string `json:"error,omitempty"`
+	// Blocked 表示该动作在内核形状层被阻塞（planned 状态下用于区分「为什么只是计划」）。
+	Blocked bool `json:"blocked,omitempty"`
+	// BlockedReason 是阻塞原因（blocked=true 时）。
+	BlockedReason string `json:"blocked_reason,omitempty"`
+	// Executed 表示是否真实尝试执行（applied/failed 状态为 true）。
+	Executed bool `json:"executed,omitempty"`
+	// Verified 表示回读校验通过（applied 状态必为 true）。
+	Verified bool `json:"verified,omitempty"`
+	// FailedStep 是第一条失败步骤的 argv+stderr（state=failed 时）。
+	FailedStep string `json:"failed_step,omitempty"`
 }

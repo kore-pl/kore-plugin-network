@@ -54,6 +54,10 @@ type Options struct {
 	Now func() time.Time
 	// IfaceStats 覆盖 sysfs 流量读取（测试注入）。
 	IfaceStats func(name string) (*IfaceTraffic, error)
+	// RootAction 覆盖内核 root-action 通道（生产由 main 注入；测试注入记录型假实现）。
+	RootAction RootActionFunc
+	// Root 覆盖「当前是否 root」判定（测试注入；nil 时用 os.Geteuid）。
+	Root func() bool
 }
 
 // Runtime 是 network 方法的执行面。
@@ -69,6 +73,8 @@ type Runtime struct {
 	now          func() time.Time
 	ifaceStats   func(name string) (*IfaceTraffic, error)
 	capabilities []string
+	rootAction   RootActionFunc
+	root         func() bool
 	// journal 是宿主变更账本（<StateDir>/network-changes.jsonl，0600 原子追加）。
 	journal *changeJournal
 	// planMu 串行化写计划的落盘（同一时刻只让一个写计划进账本，
@@ -119,6 +125,8 @@ func New(opts Options) *Runtime {
 		now:          now,
 		ifaceStats:   ifaceStats,
 		capabilities: append([]string(nil), opts.Capabilities...),
+		rootAction:   opts.RootAction,
+		root:         opts.Root,
 		journal:      newChangeJournal(opts.StateDir),
 	}
 }

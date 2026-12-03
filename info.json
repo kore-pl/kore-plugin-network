@@ -1,7 +1,7 @@
 {
   "id": "network",
   "name": "网络管理插件",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "protocol": "kore.plugin.v1",
   "lifecycle": "lazy",
   "depth_level": "production",
@@ -28,7 +28,7 @@
     "network.changes": "system:read"
   },
   "triggers": [],
-  "requires_kore": ">=0.1.0 <0.2.0",
+  "requires_kore": ">=0.1.15 <0.2.0",
   "resources": {
     "memory_mb": 6,
     "cpu_quota": "15%",
@@ -42,5 +42,68 @@
   ],
   "size_bytes": 1569965,
   "requires_root": true,
-  "root_actions": []
+  "root_actions": [
+    {
+      "id": "ip-addr-replace",
+      "argv": [
+        "ip",
+        "addr",
+        "replace"
+      ],
+      "timeout_s": 30,
+      "description": "替换网卡地址（CIDR/网卡经受控 Tail 追加；受保护网卡在形状层拒绝）"
+    },
+    {
+      "id": "ip-route-replace",
+      "argv": [
+        "ip",
+        "route",
+        "replace"
+      ],
+      "timeout_s": 30,
+      "description": "替换路由（dst/via/dev 经受控 Tail 追加）"
+    },
+    {
+      "id": "ip-route-add",
+      "argv": [
+        "ip",
+        "route",
+        "add"
+      ],
+      "timeout_s": 30,
+      "description": "添加路由（dst/via/dev 经受控 Tail 追加；不支持 metric）"
+    },
+    {
+      "id": "ip-route-del",
+      "argv": [
+        "ip",
+        "route",
+        "del"
+      ],
+      "timeout_s": 30,
+      "description": "删除路由（dst 或 dst+dev 经受控 Tail 追加；不支持 via/metric）"
+    },
+    {
+      "id": "ip-link-up",
+      "argv": [
+        "ip",
+        "link",
+        "set",
+        "dev"
+      ],
+      "timeout_s": 30,
+      "description": "启用网卡（iface/up 经受控 Tail 追加；管理网卡保护在插件侧）"
+    },
+    {
+      "id": "ip-link-down",
+      "argv": [
+        "ip",
+        "link",
+        "set",
+        "dev"
+      ],
+      "timeout_s": 30,
+      "description": "停用网卡（iface/down 经受控 Tail 追加；管理网卡保护在插件侧）"
+    }
+  ]
 }
