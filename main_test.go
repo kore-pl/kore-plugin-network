@@ -36,6 +36,7 @@ func TestMethodCapabilitiesCoverBusinessVerbs(t *testing.T) {
 		"network.portListen":  "net:read",
 		"network.netStatus":   "net:read",
 		"network.changes":     "system:read",
+		"network.validate":    "net:read",
 	}
 	if len(info.MethodCapabilities) != len(want) {
 		t.Fatalf("method_capabilities 条数=%d，期望 %d：%v",

@@ -22,6 +22,7 @@ var businessVerbs = []string{
 	"portListen",
 	"netStatus",
 	"changes",
+	"validate",
 }
 
 // Call 执行一个 network 方法：归一方法名 → 参数校验 → 执行面。
@@ -56,6 +57,8 @@ func (r *Runtime) Call(method string, params json.RawMessage) (json.RawMessage, 
 		return callNetStatus(r, params)
 	case "changes":
 		return callChanges(r, params)
+	case "validate":
+		return validateNetworkParams(params)
 	}
 	return nil, errNotFound(method)
 }

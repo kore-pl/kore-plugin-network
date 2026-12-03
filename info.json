@@ -24,6 +24,7 @@
     "network.dnsSet": "net:write",
     "network.portListen": "net:read",
     "network.netStatus": "net:read",
+    "network.validate": "net:read",
     "network.changes": "system:read"
   },
   "triggers": [],
