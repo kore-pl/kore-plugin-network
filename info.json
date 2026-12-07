@@ -40,7 +40,34 @@
     "ops",
     "sec"
   ],
-  "size_bytes": 1569965,
+  "presets": [
+    {
+      "id": "ifaceUp",
+      "label": "启用网卡",
+      "method": "network.ifaceUp"
+    },
+    {
+      "id": "ifaceDown",
+      "label": "停用网卡",
+      "method": "network.ifaceDown"
+    },
+    {
+      "id": "dnsSet",
+      "label": "设置 DNS",
+      "method": "network.dnsSet"
+    },
+    {
+      "id": "routeAdd",
+      "label": "添加路由",
+      "method": "network.routeAdd"
+    },
+    {
+      "id": "netStatus",
+      "label": "连通性自检",
+      "method": "network.netStatus"
+    }
+  ],
+  "size_bytes": 2962999,
   "requires_root": true,
   "root_actions": [
     {
