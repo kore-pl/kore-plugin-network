@@ -1,7 +1,7 @@
 {
   "id": "network",
   "name": "网络管理插件",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "protocol": "kore.plugin.v1",
   "lifecycle": "lazy",
   "depth_level": "production",
@@ -67,7 +67,7 @@
       "method": "network.netStatus"
     }
   ],
-  "size_bytes": 2962999,
+  "size_bytes": 2963584,
   "requires_root": true,
   "root_actions": [
     {
