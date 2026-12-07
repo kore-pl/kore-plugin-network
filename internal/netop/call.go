@@ -258,12 +258,12 @@ func callChanges(r *Runtime, params json.RawMessage) (json.RawMessage, *pluginap
 // decodeParams 严格解码必填参数：拒绝未知字段（防"传错了字段还以为生效"）。
 func decodeParams(params json.RawMessage, target any) *pluginapi.Error {
 	if len(params) == 0 {
-		return invalid("缺少参数")
+		return invalid("缺少参数：请提供该方法的必填字段，字段名见 PLUGIN-PROTOCOL 或方法说明")
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(params)))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
-		return invalid("参数解析失败: " + err.Error())
+		return invalid("参数解析失败：请检查字段名与类型是否正确（" + err.Error() + "）")
 	}
 	return nil
 }
