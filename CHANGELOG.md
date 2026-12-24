@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+## [0.2.2] - 2026-12-24
+
+- 抬 `requires_kore` 上界至 `<0.3.0`，兼容内核 0.2.0；按 RELEASE.md §1 因 `info.json` 改变 dist sha 做 patch bump。
+
 ## 0.2.1 (2026-12-07)
 
 - feat(info): 补 `presets` 预置操作清单——启用/停用网卡、设置 DNS、添加路由、连通性自检

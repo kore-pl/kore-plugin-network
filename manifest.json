@@ -1,8 +1,8 @@
 {
   "id": "network",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "protocol": "kore.plugin.v1",
-  "requires_kore": ">=0.1.15 <0.2.0",
+  "requires_kore": ">=0.1.15 <0.3.0",
   "capabilities": [
     "system:admin",
     "system:read",
